@@ -147,6 +147,17 @@ from Server.Scripts.Error_Codes import ErrorCode, ServerError
 | R1706 |  SERVER_NOT_RUNNING |  The server is not running. |  
 | R1707 |  SERVER_UNRESPONSIVE |  The server is not responding. |  
 | R1708 |  SERVER_CONFIGURATION_ERROR |  Server configuration is invalid. |  
+| R1709 |  SERVER_NOT_RESPONDING |  A server did not respond to a network availability check. |
+
+**Search and game catalogue (R1800–R1899)**
+
+|  |  |  |
+| - | - | - |
+| **Code** |  **Name** |  **Description** |
+| R1801 |  SEARCH_QUERY_INVALID |  Search query is missing or invalid. |
+| R1802 |  GAME_CATALOG_UNAVAILABLE |  Could not retrieve the game catalogue from the DNS directory server. |
+| R1803 |  GAME_CATALOG_INVALID |  The game catalogue response is malformed or contains invalid entries. |
+| R1804 |  GAME_SERVER_NOT_FOUND |  The catalogue does not identify a server hosting the requested game. |
   
    
 **Warnings (W1000–W1999)**  

@@ -62,3 +62,64 @@ A license is a legal document that tells you how you can use someone else's work
 Raitile is licensed under the GNU General Public License v3.0 (GPLv3).
 
 Thanks for supporting us!
+
+## Server discovery DNS configuration
+
+Before starting server discovery, configure the DNS peer's IPv4 address in
+`Shop/Server/database/dns_server.json`:
+
+```json
+{
+    "dns": "90.38.146.108"
+}
+```
+
+Replace the temporary address with the DNS server's IPv4 address when deploying
+the store. The `dns` name must match the peer's TLS certificate. Discovery
+reports an error and does not start if this configuration or its IPv4 address
+is missing or invalid; the configured peer is added to `known_servers.json`
+automatically.
+
+## Metadata exchange
+
+The discovery listener exchanges the `known_users.json`, `known_servers.json`,
+and `known_games.json` registries with trusted servers over mutual TLS. New
+entries are merged; if the same ID has different values on two servers, the
+sync is rejected and neither copy is overwritten.
+Before a server can synchronize, its certificate name must already be listed
+in the receiving server's `known_servers.json`. User certificates can register
+their own user identity, but user clients cannot synchronize or retrieve the
+server and user registries.
+
+Game entries use the game ID as the JSON key and include a display name and
+hosting server name. When a client retrieves the catalogue, the server adds
+the current IPv4 address as `server_ip` so the client can reach the host:
+
+```json
+{
+    "game-id-123": {
+        "name": "Example game",
+        "server": "shop-server-1"
+    }
+}
+```
+
+An authenticated, registered user can retrieve the game catalogue through
+`Shop/Server/Scripts/Metadata_Exchange.py`. The Go supervisor can invoke it and
+read the returned JSON from stdout, or use `--output` to save a local copy. Run
+the command from the `Shop` directory; `catalog` registers the user's own
+certificate identity before requesting the catalogue:
+
+```sh
+python -m Server.Scripts.Metadata_Exchange catalog \
+  --server-name shop-server-1 \
+  --server-ip 192.0.2.10 \
+  --user-name alice \
+  --certificate /path/to/user.crt \
+  --private-key /path/to/user.key \
+  --output /path/to/known_games.json
+```
+
+This exchange is limited to metadata; it does not transfer game files or
+perform purchases. Users can retrieve the catalogue but cannot modify server
+or game registries.

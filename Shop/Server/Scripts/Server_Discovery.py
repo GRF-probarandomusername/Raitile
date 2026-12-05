@@ -10,12 +10,14 @@ import errno
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import socket
 import ssl
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -31,11 +33,16 @@ parent_dir = Path(__file__).resolve().parent.parent
 certs_dir = parent_dir / "certs"
 known_users_file = parent_dir / "database" / "known_users.json"
 known_servers_file = parent_dir / "database" / "known_servers.json"
+known_games_file = parent_dir / "database" / "known_games.json"
+dns_server_file = parent_dir / "database" / "dns_server.json"
 
 DISCOVERY_HOST = "0.0.0.0"
 DISCOVERY_PORT = 55555
-MAX_MESSAGE_SIZE = 64 * 1024
+DNS_SERVER_NAME = "dns"
+MAX_MESSAGE_SIZE = 4 * 1024 * 1024
 MAX_REGISTRY_ENTRIES = 10_000
+DEFAULT_CATALOG_PAGE_SIZE = 200
+MAX_CATALOG_PAGE_SIZE = 500
 SYNC_INTERVAL_SECONDS = 15
 CONNECTION_TIMEOUT_SECONDS = 3
 
@@ -46,12 +53,14 @@ RED = "\033[91m"
 GREEN = "\033[92m"
 
 Registry = dict[str, str]
+GameRegistry = dict[str, dict[str, Any]]
 
 
 @dataclass
 class DiscoveryState:
     known_users: Registry
     known_servers: Registry
+    known_games: GameRegistry
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
 
@@ -138,6 +147,117 @@ def validate_registry(value: Any) -> Registry:
     return registry
 
 
+def validate_game_registry(value: Any) -> GameRegistry:
+    if not isinstance(value, dict) or len(value) > MAX_REGISTRY_ENTRIES:
+        raise ServerError(ErrorCode.INVALID_REQUEST, "Game list must be a bounded JSON object.")
+
+    registry: GameRegistry = {}
+    for game_id, game in value.items():
+        if (
+            not isinstance(game_id, str)
+            or not game_id.strip()
+            or len(game_id) > 255
+            or not isinstance(game, dict)
+            or not isinstance(game.get("name"), str)
+            or not game["name"].strip()
+            or not isinstance(game.get("server"), str)
+            or not game["server"].strip()
+        ):
+            raise ServerError(
+                ErrorCode.INVALID_REQUEST,
+                f"Game list contains an invalid entry for {game_id!r}.",
+            )
+        registry[game_id] = game
+
+    try:
+        encoded = json.dumps(registry, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise ServerError(ErrorCode.INVALID_REQUEST, "Game list contains invalid JSON data.") from error
+    if len(encoded) > MAX_MESSAGE_SIZE:
+        raise ServerError(ErrorCode.INVALID_REQUEST, "Game list exceeds the message size limit.")
+    return registry
+
+
+def merge_registry(local: dict[str, Any], remote: dict[str, Any], list_name: str) -> dict[str, Any]:
+    conflicts = [
+        key for key, value in remote.items()
+        if key in local and local[key] != value
+    ]
+    if conflicts:
+        conflict_list = ", ".join(sorted(conflicts)[:20])
+        raise ServerError(
+            ErrorCode.INVALID_REQUEST,
+            f"Conflicting entries in {list_name}: {conflict_list}. No entries were merged.",
+        )
+    return local | remote
+
+
+def validate_game_hosts(games: GameRegistry, servers: Registry) -> None:
+    missing_servers = sorted(
+        {
+            game["server"]
+            for game in games.values()
+            if game["server"] not in servers
+        }
+    )
+    if missing_servers:
+        raise ServerError(
+            ErrorCode.GAME_SERVER_NOT_FOUND,
+            f"Game catalogue references unknown hosting servers: {', '.join(missing_servers[:20])}.",
+        )
+
+
+def merge_remote_metadata(
+    state: DiscoveryState,
+    peer_name: str,
+    peer_ip: str,
+    response: dict[str, Any],
+) -> tuple[bool, bool, bool]:
+    remote_servers = validate_registry(response.get("servers"))
+    remote_users = validate_registry(response.get("users"))
+    remote_games = validate_game_registry(response.get("games"))
+
+    with state.lock:
+        servers_before = state.known_servers.copy()
+        users_before = state.known_users.copy()
+        games_before = state.known_games.copy()
+        remote_servers = merge_registry(
+            remote_servers,
+            {peer_name: peer_ip},
+            "servers",
+        )
+        merged_servers = merge_registry(
+            state.known_servers,
+            remote_servers,
+            "servers",
+        )
+        merged_users = merge_registry(
+            state.known_users,
+            remote_users,
+            "users",
+        )
+        merged_games = merge_registry(
+            state.known_games,
+            remote_games,
+            "games",
+        )
+        validate_game_hosts(merged_games, merged_servers)
+
+        servers_changed = merged_servers != servers_before
+        users_changed = merged_users != users_before
+        games_changed = merged_games != games_before
+        if servers_changed:
+            save_registry(known_servers_file, merged_servers)
+        if users_changed:
+            save_registry(known_users_file, merged_users)
+        if games_changed:
+            save_game_registry(merged_games)
+        state.known_servers = merged_servers
+        state.known_users = merged_users
+        state.known_games = merged_games
+        return servers_changed, users_changed, games_changed
+
+
 def load_registry(path: Path) -> Registry | None:
     if not path.is_file():
         return None
@@ -154,16 +274,52 @@ def load_registry(path: Path) -> Registry | None:
         ) from error
 
 
-def save_registry(path: Path, registry: Registry) -> None:
+def load_known_games() -> GameRegistry:
+    if not known_games_file.is_file():
+        return {}
+    try:
+        with known_games_file.open("r", encoding="utf-8") as file:
+            return validate_game_registry(json.load(file))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ServerError) as error:
+        if isinstance(error, ServerError):
+            raise
+        raise ServerError(
+            ErrorCode.FILE_CORRUPTED,
+            f"Could not read a valid game list from {known_games_file}: {error}",
+        ) from error
+
+
+def save_registry(path: Path, registry: dict[str, Any]) -> None:
+    payload = json.dumps(registry, indent=4)
+    temporary_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as file:
-            json.dump(registry, file, indent=4)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as file:
+            temporary_path = Path(file.name)
+            file.write(payload)
+            file.flush()
+            os.fsync(file.fileno())
+        os.chmod(temporary_path, 0o600)
+        os.replace(temporary_path, path)
     except OSError as error:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
         raise ServerError(
             ErrorCode.FILE_WRITE_FAILED,
             f"Could not write registry {path}: {error}",
         ) from error
+
+
+def save_game_registry(registry: GameRegistry) -> None:
+    validated = validate_game_registry(registry)
+    save_registry(known_games_file, validated)
 
 
 def load_known_users() -> Registry:
@@ -191,6 +347,32 @@ def load_known_servers() -> Registry:
     registry = {socket.gethostname(): get_local_ipv4()}
     save_registry(known_servers_file, registry)
     return registry
+
+
+def load_dns_server_ipv4() -> str:
+    registry = load_registry(dns_server_file)
+    if registry is None:
+        raise ServerError(
+            ErrorCode.FILE_NOT_FOUND,
+            f"Required DNS server configuration is missing: {dns_server_file}. "
+            f"Add an IPv4 address under the {DNS_SERVER_NAME!r} key.",
+        )
+
+    address = registry.get(DNS_SERVER_NAME)
+    if address is None:
+        raise ServerError(
+            ErrorCode.INVALID_REQUEST,
+            f"DNS server IPv4 is not configured in {dns_server_file}; "
+            f"add an IPv4 address under the {DNS_SERVER_NAME!r} key.",
+        )
+    return address
+
+
+def register_dns_server(servers: Registry, dns_server_ipv4: str) -> Registry:
+    if servers.get(DNS_SERVER_NAME) != dns_server_ipv4:
+        servers[DNS_SERVER_NAME] = dns_server_ipv4
+        save_registry(known_servers_file, servers)
+    return servers
 
 
 def create_server_tls_context() -> ssl.SSLContext:
@@ -269,7 +451,7 @@ def handle_peer_message(
 
     action = message.get("action")
     name = message.get("name")
-    if action not in {"REGISTER_USER", "REGISTER_SERVER"}:
+    if action not in {"REGISTER_USER", "REGISTER_SERVER", "GET_GAME_CATALOG"}:
         raise ServerError(ErrorCode.INVALID_REQUEST, "Unsupported discovery action.")
     if not isinstance(name, str) or not name.strip() or len(name) > 255:
         raise ServerError(ErrorCode.INVALID_REQUEST, "Peer name is missing or invalid.")
@@ -294,15 +476,76 @@ def handle_peer_message(
 
     peer_ip = peer_address[0]
     with state.lock:
+        if action == "GET_GAME_CATALOG":
+            if name not in state.known_users:
+                raise ServerError(
+                    ErrorCode.INVALID_REQUEST,
+                    "The authenticated user is not registered on this server.",
+                )
+            validate_game_hosts(state.known_games, state.known_servers)
+            cursor = message.get("cursor")
+            page_size = message.get("limit", DEFAULT_CATALOG_PAGE_SIZE)
+            if cursor is not None and (
+                not isinstance(cursor, str) or cursor not in state.known_games
+            ):
+                raise ServerError(ErrorCode.INVALID_REQUEST, "Game catalog cursor is invalid.")
+            if (
+                not isinstance(page_size, int)
+                or isinstance(page_size, bool)
+                or not 1 <= page_size <= MAX_CATALOG_PAGE_SIZE
+            ):
+                raise ServerError(ErrorCode.INVALID_REQUEST, "Game catalog page size is invalid.")
+
+            game_ids = sorted(state.known_games)
+            start_index = game_ids.index(cursor) + 1 if cursor is not None else 0
+            page_ids = game_ids[start_index:start_index + page_size]
+            has_more = start_index + len(page_ids) < len(game_ids)
+            games_page = {
+                game_id: {
+                    **state.known_games[game_id],
+                    "server_ip": state.known_servers[
+                        state.known_games[game_id]["server"]
+                    ],
+                }
+                for game_id in page_ids
+            }
+            send_json(
+                connection,
+                {
+                    "status": "OK",
+                    "games": games_page,
+                    "next_cursor": page_ids[-1] if has_more and page_ids else None,
+                },
+            )
+            return
+
+        if action == "REGISTER_SERVER" and name not in state.known_servers:
+            raise ServerError(
+                ErrorCode.INVALID_REQUEST,
+                f"Server {name} is not in the trusted server registry.",
+            )
+
         registry = state.known_users if action == "REGISTER_USER" else state.known_servers
         registry_path = known_users_file if action == "REGISTER_USER" else known_servers_file
-        registry[name] = peer_ip
-        save_registry(registry_path, registry)
-        response = {
-            "status": "OK",
-            "servers": state.known_servers.copy(),
-            "users": state.known_users.copy(),
-        }
+        existing_ip = registry.get(name)
+        if existing_ip is not None and existing_ip != peer_ip:
+            raise ServerError(
+                ErrorCode.INVALID_REQUEST,
+                f"Conflicting address for registered peer {name}; refusing to overwrite it.",
+            )
+        updated_registry = {**registry, name: peer_ip}
+        save_registry(registry_path, updated_registry)
+        if action == "REGISTER_USER":
+            state.known_users = updated_registry
+            response = {"status": "OK"}
+        else:
+            state.known_servers = updated_registry
+            response = {
+                "status": "OK",
+                "servers": state.known_servers.copy(),
+                "users": state.known_users.copy(),
+                "games": state.known_games.copy(),
+            }
     send_json(connection, response)
     console_log(GREEN, f"Registered trusted peer {name} ({peer_ip}).")
 
@@ -315,7 +558,21 @@ def handle_peer_connection(
 ) -> None:
     try:
         with tls_context.wrap_socket(raw_connection, server_side=True) as connection:
-            handle_peer_message(connection, peer_address, state)
+            try:
+                handle_peer_message(connection, peer_address, state)
+            except ServerError as error:
+                console_log(ORANGE, str(error))
+                try:
+                    send_json(
+                        connection,
+                        {
+                            "status": "ERROR",
+                            "code": error.code.value,
+                            "message": error.message,
+                        },
+                    )
+                except (OSError, ServerError) as send_error:
+                    console_log(ORANGE, f"Could not return discovery error to peer: {send_error}")
     except ServerError as error:
         console_log(ORANGE, str(error))
     except ssl.SSLError as error:
@@ -411,26 +668,33 @@ def sync_with_known_servers(
                         )
                         response = receive_json(connection)
 
-                if response is None or response.get("status") != "OK":
+                if response is None:
                     raise ServerError(
                         ErrorCode.INVALID_REQUEST,
                         f"Peer {peer_name} returned an invalid response.",
                     )
+                if response.get("status") != "OK":
+                    try:
+                        error_code = ErrorCode(response.get("code"))
+                    except (ValueError, TypeError):
+                        error_code = ErrorCode.INVALID_REQUEST
+                    raise ServerError(
+                        error_code,
+                        str(response.get("message", f"Peer {peer_name} rejected synchronization.")),
+                    )
 
-                remote_servers = validate_registry(response.get("servers"))
-                remote_users = validate_registry(response.get("users"))
-                with state.lock:
-                    servers_before = state.known_servers.copy()
-                    users_before = state.known_users.copy()
-                    state.known_servers.update(remote_servers)
-                    state.known_servers[peer_name] = peer_ip
-                    state.known_users.update(remote_users)
-                    if state.known_servers != servers_before:
-                        save_registry(known_servers_file, state.known_servers)
-                        console_log(GREEN, f"Updated the server registry from {peer_name}.")
-                    if state.known_users != users_before:
-                        save_registry(known_users_file, state.known_users)
-                        console_log(GREEN, f"Updated the user registry from {peer_name}.")
+                servers_changed, users_changed, games_changed = merge_remote_metadata(
+                    state,
+                    peer_name,
+                    peer_ip,
+                    response,
+                )
+                if servers_changed:
+                    console_log(GREEN, f"Updated the server registry from {peer_name}.")
+                if users_changed:
+                    console_log(GREEN, f"Updated the user registry from {peer_name}.")
+                if games_changed:
+                    console_log(GREEN, f"Updated the game registry from {peer_name}.")
             except ServerError as error:
                 console_log(ORANGE, str(error))
                 beep_for_sync_error()
@@ -471,9 +735,14 @@ def run_server_discovery() -> bool:
         return False
 
     try:
+        dns_server_ipv4 = load_dns_server_ipv4()
+        known_servers = register_dns_server(load_known_servers(), dns_server_ipv4)
+        known_games = load_known_games()
+        validate_game_hosts(known_games, known_servers)
         state = DiscoveryState(
             known_users=load_known_users(),
-            known_servers=load_known_servers(),
+            known_servers=known_servers,
+            known_games=known_games,
         )
         server_context = create_server_tls_context()
         client_context = create_client_tls_context()

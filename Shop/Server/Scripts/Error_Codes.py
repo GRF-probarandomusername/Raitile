@@ -92,6 +92,12 @@ class ErrorCode(str, Enum):
     SERVER_NOT_RUNNING = "R1706"
     SERVER_UNRESPONSIVE = "R1707"
     SERVER_CONFIGURATION_ERROR = "R1708"
+    SERVER_NOT_RESPONDING = "R1709"
+
+    SEARCH_QUERY_INVALID = "R1801"
+    GAME_CATALOG_UNAVAILABLE = "R1802"
+    GAME_CATALOG_INVALID = "R1803"
+    GAME_SERVER_NOT_FOUND = "R1804"
 
     FOLDER_ALREADY_EXISTS = "W1001"
     CERTIFICATE_EXPIRING_SOON = "W1002"
@@ -200,6 +206,11 @@ ERROR_CODE_INFO: dict[ErrorCode, ErrorCodeInfo] = {
     ErrorCode.SERVER_NOT_RUNNING: ErrorCodeInfo("SERVER_NOT_RUNNING", "The server is not running.", Severity.ERROR),
     ErrorCode.SERVER_UNRESPONSIVE: ErrorCodeInfo("SERVER_UNRESPONSIVE", "The server is not responding.", Severity.ERROR),
     ErrorCode.SERVER_CONFIGURATION_ERROR: ErrorCodeInfo("SERVER_CONFIGURATION_ERROR", "Server configuration is invalid.", Severity.ERROR),
+    ErrorCode.SERVER_NOT_RESPONDING: ErrorCodeInfo("SERVER_NOT_RESPONDING", "A server did not respond to a network availability check.", Severity.ERROR),
+    ErrorCode.SEARCH_QUERY_INVALID: ErrorCodeInfo("SEARCH_QUERY_INVALID", "Search query is missing or invalid.", Severity.ERROR),
+    ErrorCode.GAME_CATALOG_UNAVAILABLE: ErrorCodeInfo("GAME_CATALOG_UNAVAILABLE", "Could not retrieve the game catalogue from the DNS directory server.", Severity.ERROR),
+    ErrorCode.GAME_CATALOG_INVALID: ErrorCodeInfo("GAME_CATALOG_INVALID", "The game catalogue response is malformed or contains invalid entries.", Severity.ERROR),
+    ErrorCode.GAME_SERVER_NOT_FOUND: ErrorCodeInfo("GAME_SERVER_NOT_FOUND", "The catalogue does not identify a server hosting the requested game.", Severity.ERROR),
     ErrorCode.FOLDER_ALREADY_EXISTS: ErrorCodeInfo("FOLDER_ALREADY_EXISTS", "A folder already exists.", Severity.WARNING),
     ErrorCode.CERTIFICATE_EXPIRING_SOON: ErrorCodeInfo("CERTIFICATE_EXPIRING_SOON", "A certificate will expire soon.", Severity.WARNING),
     ErrorCode.LOW_DISK_SPACE: ErrorCodeInfo("LOW_DISK_SPACE", "Disk space is running low.", Severity.WARNING),

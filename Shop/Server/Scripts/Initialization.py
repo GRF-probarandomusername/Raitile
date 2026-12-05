@@ -21,9 +21,8 @@ private_folders = ["Config", "logs", "database", "Stock", "certs"]
 required_certs = ["ca.crt", "server.crt", "server.key"]
 today_date = datetime.today().strftime("%Y-%m-%d")
 logs_file_name_and_location = parent_dir / "logs" / f"logs_{today_date}.txt"
-# Temporarily disable log and crash-log file writes.
+# Temporarily disable log file writes.
 FILE_LOGGING_ENABLED = False  # Python logging is temporary: since the main thread will be run by a Go application, this variable stops Python from writing logs to avoid file corruption. Eventually, Python won't log at all.
-init_stack_trace = ["------------------------------- Begin Stack Trace -----------------------------------------\n"]
 
 # Terminal colors
 RESET = "\033[0m"
@@ -56,32 +55,6 @@ def bip_error():
 
 def now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def next_crash_log_path():
-    crash_log_id = 1
-    while True:
-        candidate = parent_dir / "logs" / f"crash_logs_{today_date}_{crash_log_id}.txt"
-        if not candidate.exists():
-            return candidate
-        crash_log_id += 1
-
-
-# Select the next available crash log path.
-Stack_trace_location = next_crash_log_path()
-
-
-def writing_stack_trace(crash):
-    if not FILE_LOGGING_ENABLED:
-        return
-    if crash == True:
-        with open(Stack_trace_location, "a", encoding="utf-8") as f:
-            f.write("".join(init_stack_trace))
-        with open(logs_file_name_and_location, "a", encoding="utf-8") as f:
-            f.write("".join(init_stack_trace))
-    else:
-        with open(logs_file_name_and_location, "a", encoding="utf-8") as f:
-            f.write("".join(init_stack_trace))
 
 
 # Verify the authenticity of the certificates.
@@ -147,17 +120,7 @@ def verify_certificates():
 # Main execution
 def run_initialization() -> bool:
     """Initialize the server and return whether it is ready to run."""
-    global Stack_trace_location
-    Stack_trace_location = next_crash_log_path()
-    init_stack_trace.clear()
-    init_stack_trace.append(
-        "------------------------------- Begin Stack Trace -----------------------------------------\n"
-    )
-
     try:
-        init_stack_trace.append(
-            f"[{ErrorCode.INITIALIZATION_STARTED.value}] [{now()}] Initialization started.\n"
-        )
         # Creating folders & permissions
         for folder in public_folders:
             folder_path = parent_dir / folder
@@ -180,12 +143,6 @@ def run_initialization() -> bool:
                     f"WARNING: Public folder already exists: {folder}\n"
                 )
                 print(f"{ORANGE}{warning.rstrip()}{RESET}")
-                init_stack_trace.append(warning)
-            else:
-                init_stack_trace.append(
-                    f"[{ErrorCode.FOLDER_CREATED.value}] [{now()}] "
-                    f"Created public folder: {folder}\n"
-                )
 
         for folder in private_folders:
             folder_path = parent_dir / folder
@@ -208,12 +165,6 @@ def run_initialization() -> bool:
                     f"WARNING: Private folder already exists: {folder}\n"
                 )
                 print(f"{ORANGE}{warning.rstrip()}{RESET}")
-                init_stack_trace.append(warning)
-            else:
-                init_stack_trace.append(
-                    f"[{ErrorCode.FOLDER_CREATED.value}] [{now()}] "
-                    f"Created private folder: {folder}\n"
-                )
             if os.name != "nt":
                 try:
                     os.chmod(folder_path, 0o700)
@@ -246,15 +197,7 @@ def run_initialization() -> bool:
                     f"Could not secure the server private key: {error}",
                 ) from error
 
-        try:
-            verify_certificates()
-        except ServerError as certificate_error:
-            init_stack_trace.append(f"[{now()}] {certificate_error}\n")
-            raise
-        init_stack_trace.append(
-            f"[{ErrorCode.CERTIFICATES_VERIFIED.value}] [{now()}] "
-            "Security certificates verified successfully.\n"
-        )
+        verify_certificates()
 
         if FILE_LOGGING_ENABLED:
             try:
@@ -265,34 +208,25 @@ def run_initialization() -> bool:
                     ErrorCode.LOG_WRITE_FAILED,
                     f"Could not write to {logs_file_name_and_location}: {error}",
                 ) from error
-        init_stack_trace.append(
-            f"[{ErrorCode.INITIALIZATION_COMPLETED.value}] [{now()}] "
-            "Initialization completed.\n"
-        )
     except Exception as e:
         if isinstance(e, ServerError):
             error_message = str(e)
         else:
             error_message = f"[{ErrorCode.INITIALIZATION_FAILED.value}] {e}"
         print(f"{RED}[{now()}] Initialization error: {error_message}{RESET}")
-        init_stack_trace.append(f"[{now()}] Initialization error: {error_message}\n")
         try:
-            if bip_error():
-                init_stack_trace.append(f"[{now()}] Audio notification sent.\n")
-            else:
+            if not bip_error():
                 warning = (
                     f"[{ErrorCode.AUDIO_NOTIFICATION_FAILED.value}] [{now()}] "
                     "WARNING: Audio notification unavailable (aplay not found).\n"
                 )
                 print(f"{ORANGE}{warning.rstrip()}{RESET}")
-                init_stack_trace.append(warning)
         except Exception as audio_error:
             warning = (
                 f"[{ErrorCode.AUDIO_NOTIFICATION_FAILED.value}] [{now()}] "
                 f"WARNING: Audio notification failed: {audio_error}\n"
             )
             print(f"{ORANGE}{warning.rstrip()}{RESET}")
-            init_stack_trace.append(warning)
             if FILE_LOGGING_ENABLED:
                 try:
                     with open(logs_file_name_and_location, "a", encoding="utf-8") as f:
@@ -312,18 +246,7 @@ def run_initialization() -> bool:
                     f"{ORANGE}[{ErrorCode.LOG_WRITE_FAILED.value}] "
                     f"Could not write initialization error to log: {log_error}{RESET}"
                 )
-        init_stack_trace.append(f"[{now()}] Exiting with status code 1.\n")
-        init_stack_trace.append("--------------------------------- Ending Stack Trace ------------------------------\n")
-        try:
-            writing_stack_trace(crash=True)
-        except OSError as log_error:
-            print(
-                f"{ORANGE}[{ErrorCode.STACK_TRACE_WRITE_FAILED.value}] "
-                f"Could not write crash stack trace: {log_error}{RESET}"
-            )
         print(f"{RED}[{now()}] Exiting with status code 1{RESET}")
-        print(f"{YELLOW}[{now()}] Stack trace(the most important part) :{RESET}")
-        print(f"{YELLOW}{''.join(init_stack_trace)}{RESET}")
         return False
 
     else:
@@ -331,15 +254,6 @@ def run_initialization() -> bool:
             f"{GREEN}[{ErrorCode.INITIALIZATION_COMPLETED.value}] [{now()}] "
             f"Successfully initialized Raitile Shop (Server Side){RESET}"
         )
-        init_stack_trace.append(f"------------------------------ Initialization Trace Ended ----------------------------------\n")
-        try:
-            writing_stack_trace(crash=False)
-        except OSError as log_error:
-            print(
-                f"{RED}[{ErrorCode.STACK_TRACE_WRITE_FAILED.value}] "
-                f"Could not write initialization stack trace: {log_error}{RESET}"
-            )
-            return False
         return True
 
 

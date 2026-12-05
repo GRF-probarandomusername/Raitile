@@ -33,6 +33,10 @@ There are many ways to contribute to Raitile:
 - **Switch to Raitile (coming later):** Start using and publishing with Raitile products.
 - **Simply appreciate our work:** Every bit of support counts!
 
+For more info see:
+
+`Raitile/CONTRIBUTING.md`
+
 ## Project Status and Development Philosophy
 
 Raitile is currently in its early planning and development stage. No functional product has been released yet, but the project is actively being built.
